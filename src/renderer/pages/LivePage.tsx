@@ -1,13 +1,7 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-14（HLS 慢启动宽容版）：
-//   · 1035_1 湖南卫视实测首帧 24s，20s appendStuck 误判。改为 30s 提示“加载缓慢”但不中断，60s 才 retry。
-//   · maxBufferHole 1.0→1.5，源端分片边界 400~600ms 空洞不再频繁 nudging。
-//   · detectStallWithCurrentTimeMs 4000→6000，nudging 后短暂 stall 不再频繁报。
-//   · currentTime>0.1 即视为播放成功，即使 buffered 很小。
-//   · 非 fatal 的 fragParsingError/bufferSeekOverHole/bufferStalledError 全部忽略。
-//   · TS 分支保持上一版行为不变。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
+import { defineMpvVideoElement } from 'electron-mpv-video/renderer'; // ★ 引入 MPV
 import { client } from '../api/client';
 import { ipcInvoke } from '../api/ipc';
 import type {
@@ -25,6 +19,9 @@ import {
   resolveDirectPlaybackMode,
   type PlaybackMode,
 } from '../live/livePlaybackProbe';
+
+// ★ 注册自定义元素 <mpv-video>
+defineMpvVideoElement();
 
 // ============================================================================
 // ===== TS 诊断日志 =====
@@ -50,7 +47,6 @@ function tsDiag(tag: string, payload?: unknown): void {
     : `[TS-DIAG ${ts}] ${tag} ${tsDiagSafeJson(payload)}`;
   tsDiagBuffer.push(line);
   if (tsDiagBuffer.length > TS_DIAG_MAX) tsDiagBuffer.shift();
-  // eslint-disable-next-line no-console
   console.log(line);
 }
 
@@ -174,7 +170,6 @@ interface EngineCallbacks {
   onBadSegment?: (info: { readyState: number; decodedFrames: number; speed: number }) => void;
 }
 
-// TS 阈值
 const FIRST_FRAME_GRACE_SECONDS = 15;
 const MIDSTREAM_STUCK_SECONDS = 8;
 const HEVC_MIDSTREAM_STUCK_SECONDS = 11;
@@ -182,9 +177,6 @@ const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
 
-// ★ HLS 阈值（本版核心改动）
-//   1035_1 湖南卫视实测首帧 24s，20s appendStuck 误判。
-//   改为：30s 提示“加载缓慢”但不中断；45s 无 metadata 提示无法加载；60s 才 retry。
 const HLS_FIRST_FRAME_GRACE_SECONDS = 60;
 const HLS_APPEND_STUCK_SECONDS = 30;
 const HLS_NO_METADATA_SECONDS = 45;
@@ -193,6 +185,7 @@ const HLS_RETRY_INTERVAL_MS = 6000;
 
 class LiveEngine {
   private video: HTMLVideoElement;
+  private mpvVideo: any; // ★ MPV 实例引用
   private cb: EngineCallbacks;
   private destroyed = false;
 
@@ -228,8 +221,9 @@ class LiveEngine {
 
   private boundVideoListeners: Array<[string, EventListener]> = [];
 
-  constructor(video: HTMLVideoElement, cb: EngineCallbacks) {
+  constructor(video: HTMLVideoElement, mpvVideo: any, cb: EngineCallbacks) {
     this.video = video;
+    this.mpvVideo = mpvVideo;
     this.cb = cb;
     this.bindVideoEvents();
   }
@@ -255,11 +249,30 @@ class LiveEngine {
     this.currentMode = detected.mode;
     this.cb.onModeDetected?.(detected.mode, detected.reason);
 
-    if (detected.kind === 'hls') this.playHls(url);
-    else if (detected.kind === 'flv') void this.playMpegts('flv', url, detected.mode);
-    else if (detected.kind === 'ts') void this.playMpegts('mpegts', url, detected.mode);
-    else if (detected.kind === 'native') this.playNative(url);
-    else this.playHls(url);
+    // ★ 核心切换逻辑：
+    // 如果是 HLS 流，隐藏 video，显示 mpv-video，并交给 mpv。
+    // 如果是 TS/FLV 流，隐藏 mpv-video，显示 video，并使用原来的 mpegts.js。
+    if (detected.kind === 'hls') {
+      this.video.style.display = 'none';
+      if (this.mpvVideo) {
+        this.mpvVideo.style.display = 'block';
+        this.playMpv(url);
+      } else {
+        tsDiag('mpv.missing', 'MPV 元素未挂载，回退至 HLS.js');
+        this.video.style.display = 'block';
+        this.playHls(url);
+      }
+    } else {
+      if (this.mpvVideo) {
+        this.mpvVideo.style.display = 'none';
+        try { this.mpvVideo.destroy(); } catch {}
+      }
+      this.video.style.display = 'block';
+      if (detected.kind === 'flv') void this.playMpegts('flv', url, detected.mode);
+      else if (detected.kind === 'ts') void this.playMpegts('mpegts', url, detected.mode);
+      else if (detected.kind === 'native') this.playNative(url);
+      else this.playHls(url); // 未知兜底
+    }
   }
 
   private safePlay() {
@@ -281,7 +294,24 @@ class LiveEngine {
     this.safePlay();
   }
 
-  // ---------- HLS：交给 hls.js 自己恢复 + 慢启动宽容 ----------
+  // ---------- ★ 新增：MPV 播放逻辑 ----------
+  private playMpv(url: string) {
+    tsDiag('mpv.play', { url: redactUrl(url) });
+    this.mpvVideo.open(url).then(() => {
+      this.mpvVideo.play();
+      // 模拟一个成功回调，让外部的重连逻辑知道播放已经恢复
+      this.cb.onVideoError('');
+    }).catch((err: any) => {
+      tsDiag('mpv.error', err);
+      this.cb.onVideoError('MPV 内核加载失败，已回退至 HLS.js');
+      // 终极兜底：如果 MPV 失败，立刻切回 HLS.js 硬扛
+      this.video.style.display = 'block';
+      if (this.mpvVideo) this.mpvVideo.style.display = 'none';
+      this.playHls(url);
+    });
+  }
+
+  // ---------- 兜底：原有 HLS.js 逻辑 ----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
@@ -292,26 +322,19 @@ class LiveEngine {
       lowLatencyMode: false,
       backBufferLength: 30,
       maxBufferLength: 20,
-
-      // ★ 放宽 stall/gap 判定
-      detectStallWithCurrentTimeMs: 6000,   // 4000 → 6000
+      detectStallWithCurrentTimeMs: 6000,
       highBufferWatchdogPeriod: 8,
-      maxBufferHole: 1.5,                    // 1.0 → 1.5，源端洞 400~600ms，1.0 卡边界
+      maxBufferHole: 1.5,
       nudgeOffset: 0.3,
       nudgeMaxRetry: 8,
-
-      // ★ 分片失败多给几次机会
       fragLoadingMaxRetry: 8,
       fragLoadingRetryDelay: 1500,
       fragLoadingTimeOut: 40000,
-
       manifestLoadingTimeOut: 20000,
       manifestLoadingMaxRetry: 8,
       manifestLoadingRetryDelay: 500,
       levelLoadingTimeOut: 20000,
-
       appendErrorMaxRetry: 10,
-
       xhrSetup: (xhr: XMLHttpRequest) => { xhr.withCredentials = false; },
     });
     this.hls = hls;
@@ -350,7 +373,6 @@ class LiveEngine {
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
-  // ---------- HLS 看门狗：慢启动宽容 ----------
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     const v = this.video;
@@ -365,7 +387,6 @@ class LiveEngine {
       if (this.destroyed) return;
       if (this.currentMode !== 'live') return;
 
-      // ★ currentTime 推进过即视为播放成功，即使 buffered 很小
       if (v.currentTime > 0.1) this.hlsHasPlayedOnce = true;
 
       if (!this.hlsHasPlayedOnce) {
@@ -373,35 +394,20 @@ class LiveEngine {
         const buf = v.buffered;
         const hasBuffer = buf.length > 0 && buf.end(buf.length - 1) > buf.start(buf.length - 1);
 
-        // ★ 30s：有 metadata 但仍无 buffer → 提示加载缓慢，不中断
-        //   1035_1 实测 24s 才 append 成功，30s 阈值不误杀
         if (elapsed >= HLS_APPEND_STUCK_SECONDS && v.readyState >= 1 && !hasBuffer && !stuckNotified) {
           stuckNotified = true;
-          tsDiag('hls.watchdog.appendStuck', {
-            elapsed: Math.round(elapsed),
-            readyState: v.readyState,
-            currentTime: +v.currentTime.toFixed(2),
-            buffered: bufferSnapshot(v),
-          });
+          tsDiag('hls.watchdog.appendStuck', { elapsed: Math.round(elapsed), readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
           this.cb.onVideoError('该线路加载缓慢，请稍候或切换其他线路');
-          // 不 return，继续等；60s 仍未出首帧才 retry
         }
 
-        // ★ 45s：连 loadedmetadata 都没有 → 源端/init 段问题
         if (elapsed >= HLS_NO_METADATA_SECONDS && v.readyState === 0 && !stuckNotified) {
           stuckNotified = true;
           tsDiag('hls.watchdog.noMetadata', { elapsed: Math.round(elapsed) });
           this.cb.onVideoError('该线路无法加载，建议切换其他线路');
         }
 
-        // ★ 60s：仍无首帧 → retry
         if (elapsed >= HLS_FIRST_FRAME_GRACE_SECONDS) {
-          tsDiag('hls.watchdog.firstFrameTimeout', {
-            elapsed: Math.round(elapsed),
-            readyState: v.readyState,
-            currentTime: +v.currentTime.toFixed(2),
-            buffered: bufferSnapshot(v),
-          });
+          tsDiag('hls.watchdog.firstFrameTimeout', { elapsed: Math.round(elapsed), readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
           this.scheduleRetry();
           firstFrameStartAt = Date.now();
           stuckNotified = false;
@@ -409,24 +415,15 @@ class LiveEngine {
         return;
       }
 
-      // ★ 播放过之后：currentTime 30s 不动才 retry
       if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
 
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
         if (this.stuckSeconds === 10) {
-          tsDiag('hls.watchdog.suspect10s', {
-            readyState: v.readyState,
-            currentTime: +v.currentTime.toFixed(2),
-            buffered: bufferSnapshot(v),
-          });
+          tsDiag('hls.watchdog.suspect10s', { readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
         }
         if (this.stuckSeconds >= HLS_MIDSTREAM_STUCK_SECONDS) {
-          tsDiag('hls.watchdog.stuck30s', {
-            readyState: v.readyState,
-            currentTime: +v.currentTime.toFixed(2),
-            buffered: bufferSnapshot(v),
-          });
+          tsDiag('hls.watchdog.stuck30s', { readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
           this.stuckSeconds = 0;
           this.scheduleRetry();
         }
@@ -437,7 +434,7 @@ class LiveEngine {
     }, 1000);
   }
 
-  // ---------- TS ----------
+  // ---------- TS 保留原样 ----------
   private async playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode) {
     this.destroyMpegts();
     this.firstCanPlaySeen = false;
@@ -685,6 +682,14 @@ class LiveEngine {
     if (this.destroyed || this.currentMode !== 'live') return;
     const url = this.currentUrl;
     const kind = this.currentKind;
+    
+    // 如果是 MPV 播放，重连逻辑直接重新 open
+    if (kind === 'hls' && this.mpvVideo && this.mpvVideo.style.display !== 'none') {
+      tsDiag('mpv.retry', { url: redactUrl(url) });
+      this.playMpv(url);
+      return;
+    }
+
     if (kind === 'hls' && this.hls) {
       try { this.hls.stopLoad(); this.hls.loadSource(url); this.hls.startLoad(); return; } catch { /* fallthrough */ }
     }
@@ -746,6 +751,10 @@ class LiveEngine {
     this.firstCanPlaySeen = false;
     this.hlsHasPlayedOnce = false;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
+    // 切断 MPV
+    if (this.mpvVideo) {
+      try { this.mpvVideo.destroy(); } catch {}
+    }
   }
 
   destroy() {
@@ -765,7 +774,7 @@ function bufferSnapshot(v: HTMLVideoElement): Array<{ start: number; end: number
 }
 
 // ============================================================================
-// ===== LiveVideoPlayer =====
+// ===== LiveVideoPlayer (融合双内核) =====
 // ============================================================================
 
 function LiveVideoPlayer({
@@ -776,33 +785,58 @@ function LiveVideoPlayer({
   onModeDetected?: (mode: PlaybackMode, reason: string) => void;
   onBadSegment?: (info: { readyState: number; decodedFrames: number; speed: number }) => void;
 }) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const mpvRef = useRef<any>(null);
   const engineRef = useRef<LiveEngine | null>(null);
   const cbRef = useRef({ onVideoError, onModeDetected, onBadSegment });
   cbRef.current = { onVideoError, onModeDetected, onBadSegment };
 
   useEffect(() => {
     const v = videoRef.current;
-    if (!v) return;
-    const engine = new LiveEngine(v, {
+    const container = containerRef.current;
+    if (!v || !container) return;
+
+    // 动态创建 <mpv-video>，作为隐藏的备用内核
+    const mpv = document.createElement('mpv-video');
+    mpv.setAttribute('render-mode', 'webgl');
+    mpv.style.width = '100%';
+    mpv.style.height = '100%';
+    mpv.style.backgroundColor = '#000';
+    mpv.style.display = 'none'; // 默认隐藏，等 Engine 决定
+    mpv.style.position = 'absolute';
+    mpv.style.top = '0';
+    mpv.style.left = '0';
+    container.appendChild(mpv);
+    mpvRef.current = mpv;
+
+    const engine = new LiveEngine(v, mpv, {
       onVideoError: (msg) => cbRef.current.onVideoError(msg),
       onModeDetected: (mode, reason) => cbRef.current.onModeDetected?.(mode, reason),
       onBadSegment: (info) => cbRef.current.onBadSegment?.(info),
     });
     engineRef.current = engine;
-    return () => { engine.destroy(); engineRef.current = null; };
+
+    return () => { 
+      engine.destroy(); 
+      engineRef.current = null; 
+      if (mpv) mpv.remove();
+    };
   }, []);
 
   useEffect(() => { if (url) void engineRef.current?.switchTo(url); }, [url]);
 
   return (
-    <video
-      ref={videoRef}
-      autoPlay
-      playsInline
-      controls
-      style={{ width: '100%', height: '100%', background: '#000', display: 'block' }}
-    />
+    <div ref={containerRef} style={{ width: '100%', height: '100%', position: 'relative', background: '#000' }}>
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        controls
+        style={{ width: '100%', height: '100%', display: 'block', position: 'absolute', top: 0, left: 0 }}
+      />
+      {/* <mpv-video> 会在 useEffect 中动态插入到这个容器里 */}
+    </div>
   );
 }
 
@@ -1110,6 +1144,8 @@ export default function LivePage() {
                   <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>📺</span>
                 </div>
               )}
+              
+              {/* ★ 核心渲染区：使用双内核的 LiveVideoPlayer */}
               {playUrl ? (
                 <div className="live-player" style={{ position: 'relative' }}>
                   {playbackUrl ? (
