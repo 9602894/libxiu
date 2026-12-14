@@ -4,6 +4,7 @@ import { pipeline } from 'stream/promises';
 import { execSync } from 'child_process';
 import https from 'https';
 
+// 使用修狗TV底层的 media_kit 同款版本
 const MPV_URL = 'https://github.com/media-kit/libmpv-win32-video-build/releases/download/2023-08-11/mpv-dev-x86_64-20230811-git-140ec21.7z';
 const DEST_DIR = join(process.cwd(), '.mpv-sdk');
 const ARCHIVE = join(DEST_DIR, 'mpv.7z');
@@ -24,27 +25,28 @@ async function download(url, dest) {
 }
 
 async function main() {
-  // 检查是否已经解压过
   if (existsSync(join(DEST_DIR, 'lib', 'mpv.lib'))) {
-    console.log('✔ libmpv SDK 已存在，跳过下载。');
     return;
   }
 
   mkdirSync(DEST_DIR, { recursive: true });
-  console.log('⏳ 正在从 media_kit 镜像下载 libmpv SDK...');
+  console.log('⏳ 正在下载 libmpv SDK...');
   await download(MPV_URL, ARCHIVE);
 
   console.log('📦 正在解压...');
-  // 使用系统自带的 7z 或 npm 包的 7z-wasm
-  execSync(`7z x "${ARCHIVE}" -o"${DEST_DIR}" -y`, { stdio: 'inherit' });
-
-  // 调整目录结构以适配 electron-mpv-video
-  if (!existsSync(join(DEST_DIR, 'include'))) {
-    // 如果解压出来带一层子目录，挪出来
-    execSync(`move "${join(DEST_DIR, 'mpv-dev-x86_64-*', '*')}" "${DEST_DIR}"`, { stdio: 'inherit' });
+  // 简单粗暴，依赖系统有 7z 命令，如果没有可替换为第三方包
+  try {
+    execSync(`7z x "${ARCHIVE}" -o"${DEST_DIR}" -y`, { stdio: 'inherit' });
+    // 如果解压后有子目录，移动出来
+    const folder = require('fs').readdirSync(DEST_DIR).find(f => f.startsWith('mpv-dev'));
+    if (folder) {
+      execSync(`move "${join(DEST_DIR, folder, '*')}" "${DEST_DIR}"`, { stdio: 'inherit' });
+      execSync(`rmdir "${join(DEST_DIR, folder)}"`, { stdio: 'inherit' });
+    }
+  } catch (e) {
+    console.error('解压失败，请确保系统安装了 7z 或者使用 7z-wasm 解压');
+    throw e;
   }
-  
-  console.log('✅ libmpv SDK 准备就绪:', DEST_DIR);
 }
 
 main().catch((err) => {
