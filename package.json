@@ -9,13 +9,14 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "dev": "concurrently -k -n vite,main,electron -c green,blue,magenta \"vite\" \"node scripts/build-main.mjs --watch\" \"wait-on tcp:5173 && electron .\"",
+    "prepare:mpv": "node scripts/prepare-mpv.mjs",
+    "dev": "npm run prepare:mpv && concurrently -k -n vite,main,electron -c green,blue,magenta \"vite\" \"node scripts/build-main.mjs --watch\" \"wait-on tcp:5173 && electron .\"",
     "build:main": "node scripts/build-main.mjs",
     "build:renderer": "vite build",
-    "build": "npm run build:main && npm run build:renderer",
+    "build": "npm run prepare:mpv && npm run build:main && npm run build:renderer",
     "start": "electron .",
     "pack": "npm run build && electron-builder --dir",
-    "dist": "node scripts/build-release.mjs",
+    "dist": "npm run build && node scripts/build-release.mjs",
     "release:upload": "node scripts/upload-release.mjs"
   },
   "author": "Win-Box-Pro",
@@ -37,6 +38,7 @@
     "wait-on": "^8.0.5"
   },
   "dependencies": {
+    "electron-mpv-video": "^1.0.0-beta.14",
     "7z-wasm": "1.2.0",
     "cheerio": "^1.2.0",
     "crypto-js": "^4.2.0",
@@ -69,7 +71,8 @@
       "!resources/**/__pycache__/**"
     ],
     "asarUnpack": [
-      "resources/**"
+      "resources/**",
+      "node_modules/electron-mpv-video/**"
     ],
     "afterPack": "scripts/after-pack.mjs",
     "compression": "maximum",
