@@ -1,12 +1,10 @@
-// scripts/prepare-mpv.mjs
 import { existsSync, mkdirSync, createWriteStream } from 'fs';
 import { join } from 'path';
 import { pipeline } from 'stream/promises';
 import { execSync } from 'child_process';
 import https from 'https';
 
-const MPV_VERSION = '20230811-git-140ec21'; // media_kit 使用的版本，与你拿到的修狗 dll 一致
-const MPV_URL = `https://github.com/media-kit/libmpv-win32-video-build/releases/download/2023-08-11/mpv-dev-x86_64-${MPV_VERSION}.7z`;
+const MPV_URL = 'https://github.com/media-kit/libmpv-win32-video-build/releases/download/2023-08-11/mpv-dev-x86_64-20230811-git-140ec21.7z';
 const DEST_DIR = join(process.cwd(), '.mpv-sdk');
 const ARCHIVE = join(DEST_DIR, 'mpv.7z');
 
@@ -26,25 +24,30 @@ async function download(url, dest) {
 }
 
 async function main() {
-  if (existsSync(join(DEST_DIR, 'include', 'mpv', 'client.h'))) {
-    console.log('libmpv SDK already exists, skipping download.');
+  // 检查是否已经解压过
+  if (existsSync(join(DEST_DIR, 'lib', 'mpv.lib'))) {
+    console.log('✔ libmpv SDK 已存在，跳过下载。');
     return;
   }
 
   mkdirSync(DEST_DIR, { recursive: true });
-  console.log('Downloading libmpv SDK from media-kit...');
+  console.log('⏳ 正在从 media_kit 镜像下载 libmpv SDK...');
   await download(MPV_URL, ARCHIVE);
 
-  console.log('Extracting...');
-  // 使用 7z 解压（Windows 自带或项目依赖 7z-wasm 也可）
+  console.log('📦 正在解压...');
+  // 使用系统自带的 7z 或 npm 包的 7z-wasm
   execSync(`7z x "${ARCHIVE}" -o"${DEST_DIR}" -y`, { stdio: 'inherit' });
 
-  // media-kit 的包解压后可能有子目录，调整一下结构
-  // 确保最终 DEST_DIR 下有 include/mpv/client.h, lib/mpv.lib, bin/libmpv-2.dll
-  console.log('libmpv SDK ready at:', DEST_DIR);
+  // 调整目录结构以适配 electron-mpv-video
+  if (!existsSync(join(DEST_DIR, 'include'))) {
+    // 如果解压出来带一层子目录，挪出来
+    execSync(`move "${join(DEST_DIR, 'mpv-dev-x86_64-*', '*')}" "${DEST_DIR}"`, { stdio: 'inherit' });
+  }
+  
+  console.log('✅ libmpv SDK 准备就绪:', DEST_DIR);
 }
 
 main().catch((err) => {
-  console.error('Failed to prepare libmpv:', err);
+  console.error('❌ 获取 libmpv 失败:', err);
   process.exit(1);
 });
