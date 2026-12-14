@@ -127,15 +127,29 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$libmpvDir\lib" | Out-Null
           New-Item -ItemType Directory -Force -Path "$libmpvDir\bin" | Out-Null
 
-          # 下载 SDK（使用 zhongfly 的最新版）
-          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/20240414/mpv-dev-lgpl-x86_64-20240414-git-a7e1947.7z"
+          # 使用最新的 zhongfly 构建版本（2024-04-28 更新）
+          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/20240428/mpv-dev-lgpl-x86_64-20240428-git-8c1b029.7z"
+          
           $archive = Join-Path $env:RUNNER_TEMP "mpv-sdk.7z"
           Write-Host "⬇ 下载 libmpv SDK..."
-          Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+          
+          $attempts = 0
+          while ($attempts -lt 3) {
+            $attempts++
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing -TimeoutSec 120
+              break
+            } catch {
+              if ($attempts -ge 3) { throw "下载失败: $_" }
+              Write-Host "下载失败，3 秒后重试..."
+              Start-Sleep -Seconds 3
+            }
+          }
           
           # 解压
           Write-Host "📦 解压 libmpv SDK..."
           7z x $archive -o"$libmpvDir" -y
+          if ($LASTEXITCODE -ne 0) { throw "7z 解压失败" }
 
           # 如果解压出来套了子文件夹，把它里面的文件移出来
           $subDirs = Get-ChildItem $libmpvDir -Directory | Where-Object { $_.Name -like "*mpv*" }
@@ -147,21 +161,24 @@ jobs:
                   if (-not (Test-Path $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
                   Move-Item $_.FullName -Destination $destPath -Force
               }
+              # 删掉空的子文件夹
+              Remove-Item -Recurse -Force $subDirs[0].FullName
           }
 
           # 生成 MSVC 所需的 mpv.lib
           Write-Host "🔧 生成 mpv.lib..."
           cd $libmpvDir
-          # 使用 Visual Studio 提供的 lib.exe
+          
           $vsPath = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC"
-          $libExe = Get-ChildItem $vsPath -Recurse -Filter "lib.exe" | Select-Object -First 1
+          $libExe = Get-ChildItem $vsPath -Recurse -Filter "lib.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $libExe) {
-              # 如果找不到，尝试社区版
               $vsPath = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC"
-              $libExe = Get-ChildItem $vsPath -Recurse -Filter "lib.exe" | Select-Object -First 1
+              $libExe = Get-ChildItem $vsPath -Recurse -Filter "lib.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           }
-          if (-not $libExe) { throw "找不到 lib.exe" }
+          if (-not $libExe) { throw "找不到 lib.exe，请检查 Visual Studio Build Tools 环境" }
+          
           & $libExe.FullName /def:bin\libmpv-2.dll /out:lib\mpv.lib /machine:x64
+          if ($LASTEXITCODE -ne 0) { throw "生成 mpv.lib 失败" }
           
           Write-Host "✅ libmpv SDK 环境准备就绪！"
 
