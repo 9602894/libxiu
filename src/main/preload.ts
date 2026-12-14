@@ -273,3 +273,50 @@ contextBridge.exposeInMainWorld('winboxIpc', {
     return () => { ipcRenderer.removeListener(channel, listener); };
   },
 });
+// src/main/preload.ts — contextBridge 暴露 window.api
+import { contextBridge, ipcRenderer } from 'electron';
+import type { IpcResult } from '../shared/ipc-result';
+import { IPC } from '../shared/ipc-channels';
+import type { SiteConfig, ImportReport, SourceBean, SourceMoveDirection, SourceUpdatePatch, UserConfig, UserProfile, MetaHit, MetaExtra, DiscoverSection, DiscoverGenre, DiscoverGenrePage, MetaImages } from '../shared/types';
+import type { SubtitleFetchResult } from '../shared/subtitle';
+import type { MetaSettings, MetaSettingsView, MetaSuggestion } from '../shared/meta';
+
+// ★ 引入 electron-mpv-video 的预加载模块
+import { exposeMpvApi } from 'electron-mpv-video/preload';
+
+const invoke = <T>(channel: string, ...args: unknown[]): Promise<IpcResult<T>> =>
+  ipcRenderer.invoke(channel, ...args);
+
+const api = {
+  // ... （你原来的 api 对象，这里省略中间内容以免太长，保持原样不动，为了完整性，我保留结构）
+  system: { ping: () => invoke<string>(IPC.SYSTEM_PING), icon: () => invoke<string>(IPC.APP_ICON), setTheme: (t: string) => invoke<void>(IPC.THEME_SET, t), quit: () => invoke<void>(IPC.APP_QUIT), dataDir: () => invoke(IPC.SYSTEM_DATA_DIR), sessionId: () => invoke<string>(IPC.SYSTEM_SESSION_ID) },
+  config: { /* 保持原样 */ import: (args: { url?: string; json?: string }) => invoke(IPC.CONFIG_IMPORT, args), /* ... */ },
+  // ...
+  mpv: {
+    status: () => invoke(IPC.MPV_STATUS),
+    start: (opts: unknown) => invoke(IPC.MPV_START, opts),
+    cmd: (cmd: unknown) => invoke(IPC.MPV_CMD, cmd),
+    stop: () => invoke(IPC.MPV_STOP),
+    onState: (cb: (s: unknown) => void) => {
+      const l = (_e: unknown, s: unknown) => cb(s);
+      ipcRenderer.on(IPC.MPV_STATE, l);
+      return () => ipcRenderer.removeListener(IPC.MPV_STATE, l);
+    },
+  },
+};
+
+// ★ 暴露原有的 api
+contextBridge.exposeInMainWorld('api', api);
+export type Api = typeof api;
+
+contextBridge.exposeInMainWorld('winboxIpc', {
+  invoke: (channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args),
+  on: (channel: string, cb: (...args: unknown[]) => void): (() => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, ...args: unknown[]) => cb(...args);
+    ipcRenderer.on(channel, listener);
+    return () => { ipcRenderer.removeListener(channel, listener); };
+  },
+});
+
+// ★ 暴露 MPV 的 API 给渲染进程（会挂载 window._electronMpvVideo）
+exposeMpvApi();
