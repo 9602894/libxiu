@@ -34,14 +34,8 @@ on:
 permissions:
   contents: write
 
-# ==================================================================
-# 全局镜像加速配置（国内网络环境必需）
-# ==================================================================
 env:
   GH_PROXY: "https://gh-proxy.com/"
-  # 备选镜像（若主镜像失效可切换）：
-  # GH_PROXY: "https://ghproxy.net/"
-  # GH_PROXY: "https://ghproxy.homeboyc.cn/"
 
 jobs:
   build-windows:
@@ -120,8 +114,63 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      # ==================================================================
+      # ★ 新增：准备 libmpv SDK（用于编译 electron-mpv-video）
+      # ==================================================================
+      - name: Prepare libmpv SDK
+        if: github.event.inputs.action != 'delete-only'
+        shell: pwsh
+        run: |
+          Write-Host "正在准备 libmpv SDK 环境..."
+          $libmpvDir = "C:\Users\runneradmin\libmpv"
+          New-Item -ItemType Directory -Force -Path "$libmpvDir\include" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$libmpvDir\lib" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$libmpvDir\bin" | Out-Null
+
+          # 下载 SDK（使用 zhongfly 的最新版）
+          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/20240414/mpv-dev-lgpl-x86_64-20240414-git-a7e1947.7z"
+          $archive = Join-Path $env:RUNNER_TEMP "mpv-sdk.7z"
+          Write-Host "⬇ 下载 libmpv SDK..."
+          Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+          
+          # 解压
+          Write-Host "📦 解压 libmpv SDK..."
+          7z x $archive -o"$libmpvDir" -y
+
+          # 如果解压出来套了子文件夹，把它里面的文件移出来
+          $subDirs = Get-ChildItem $libmpvDir -Directory | Where-Object { $_.Name -like "*mpv*" }
+          if ($subDirs) {
+              Get-ChildItem $subDirs[0].FullName -Recurse -File | ForEach-Object {
+                  $relPath = $_.FullName.Substring($subDirs[0].FullName.Length + 1)
+                  $destPath = Join-Path $libmpvDir $relPath
+                  $destDir = Split-Path $destPath -Parent
+                  if (-not (Test-Path $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
+                  Move-Item $_.FullName -Destination $destPath -Force
+              }
+          }
+
+          # 生成 MSVC 所需的 mpv.lib
+          Write-Host "🔧 生成 mpv.lib..."
+          cd $libmpvDir
+          # 使用 Visual Studio 提供的 lib.exe
+          $vsPath = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC"
+          $libExe = Get-ChildItem $vsPath -Recurse -Filter "lib.exe" | Select-Object -First 1
+          if (-not $libExe) {
+              # 如果找不到，尝试社区版
+              $vsPath = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC"
+              $libExe = Get-ChildItem $vsPath -Recurse -Filter "lib.exe" | Select-Object -First 1
+          }
+          if (-not $libExe) { throw "找不到 lib.exe" }
+          & $libExe.FullName /def:bin\libmpv-2.dll /out:lib\mpv.lib /machine:x64
+          
+          Write-Host "✅ libmpv SDK 环境准备就绪！"
+
       - name: Install dependencies
         if: github.event.inputs.action != 'delete-only'
+        env:
+          MPV_INCLUDE_DIR: "C:\\Users\\runneradmin\\libmpv\\include"
+          MPV_LIB: "C:\\Users\\runneradmin\\libmpv\\lib\\mpv.lib"
+          MPV_RUNTIME_DIR: "C:\\Users\\runneradmin\\libmpv\\bin"
         run: npm install
 
       # ==================================================================
@@ -147,7 +196,7 @@ jobs:
           }
 
       # ==================================================================
-      # 2. JRE 21（通过镜像加速下载）
+      # 2. JRE 21
       # ==================================================================
       - name: Prepare JRE
         if: github.event.inputs.action != 'delete-only'
@@ -177,8 +226,7 @@ jobs:
           & "$jreDir/bin/java.exe" -version
 
       # ==================================================================
-      # 3. dex2jar 完整工具链（通过镜像加速下载）
-      #    关键：下载完整 dex-tools 包，包含所有修复工具
+      # 3. dex2jar 完整工具链
       # ==================================================================
       - name: Prepare dex2jar
         if: github.event.inputs.action != 'delete-only'
@@ -207,17 +255,13 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path $d2j | Out-Null
 
-          # ★ 复制所有 jar（包括根目录和 lib 子目录）
           Get-ChildItem "$($inner.FullName)/*.jar" | Copy-Item -Destination $d2j -Force
           if (Test-Path "$($inner.FullName)/lib") {
             Get-ChildItem "$($inner.FullName)/lib/*.jar" | Copy-Item -Destination $d2j -Force
           }
-          # 复制 bat/sh 脚本（Windows 下 bat 是关键）
           Get-ChildItem "$($inner.FullName)/*.bat" -ErrorAction SilentlyContinue | Copy-Item -Destination $d2j -Force
           Get-ChildItem "$($inner.FullName)/*.sh"  -ErrorAction SilentlyContinue | Copy-Item -Destination $d2j -Force
 
-          # ★ 将 dex2jar 的全部运行时依赖复制到 libs/
-          #    这是修复 "DEX 构造器修复工具缺失" 的关键
           $libs = "resources/jvm/libs"
           New-Item -ItemType Directory -Force -Path $libs | Out-Null
           $allJars = Get-ChildItem $d2j -Filter "*.jar" -Recurse -File
@@ -226,7 +270,6 @@ jobs:
             Write-Host "  → libs/$(Split-Path $jar.FullName -Leaf)"
           }
 
-          # 验证关键修复工具是否存在
           $checkJars = @("d2j-dex-recompute-checksum*.jar", "d2j-dex2jar*.jar", "dex-reader*.jar", "dex-ir*.jar")
           foreach ($pattern in $checkJars) {
             $found = Get-ChildItem $d2j -Filter $pattern -Recurse -File | Select-Object -First 1
@@ -236,7 +279,7 @@ jobs:
           Write-Host "dex2jar 工具链准备完成"
 
       # ==================================================================
-      # 4. Maven 依赖（通过镜像加速下载）
+      # 4. Maven 依赖
       # ==================================================================
       - name: Prepare Maven deps
         if: github.event.inputs.action != 'delete-only'
@@ -268,7 +311,7 @@ jobs:
           }
 
       # ==================================================================
-      # 5. Patch stubs-src：补两个缺失类
+      # 5. Patch stubs-src
       # ==================================================================
       - name: Patch stubs-src
         if: github.event.inputs.action != 'delete-only'
@@ -422,7 +465,6 @@ jobs:
           }
           if ($missing.Count -gt 0) { throw "缺失：$($missing -join ', ')" }
 
-          # ★ 额外校验：dex2jar 修复工具是否齐全
           Write-Host "`n=== 校验 dex2jar 修复工具 ==="
           $d2jChecks = @(
             "d2j-dex2jar*.jar",
