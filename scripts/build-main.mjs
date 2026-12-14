@@ -15,7 +15,17 @@ const opts = {
   sourcemap: true,
   // ★ 2026-09-24：wasm 解压库（字幕压缩包）走 external，运行时从 node_modules 加载，
   //   wasm 二进制由代码内 `wasmBinary` 显式传入（不依赖库内部的 __dirname 路径解析）。
-  external: ['electron', 'iconv-lite', 'fast-xml-parser', 'node-unrar-js', '7z-wasm'],
+  // ★ 2026-12-14：加入 electron-mpv-video，避免 esbuild 尝试打包原生 .node 文件失败。
+  external: [
+    'electron',
+    'iconv-lite',
+    'fast-xml-parser',
+    'node-unrar-js',
+    '7z-wasm',
+    'electron-mpv-video',
+    'electron-mpv-video/main',
+    'electron-mpv-video/preload'
+  ],
   logLevel: 'info',
 };
 
